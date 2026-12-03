@@ -219,12 +219,6 @@ pub trait ContentRepository: Send + Sync {
     /// True if the genesis node is present in the local DAG.
     async fn has_genesis(&self, genesis_cid: &str) -> Result<bool>;
 
-    /// List all content genesis CIDs.
-    ///
-    /// # Returns
-    /// List of all genesis CIDs in the repository.
-    async fn list_contents(&self) -> Result<Vec<String>>;
-
     /// Get the access policy for content.
     ///
     /// # Arguments

@@ -747,7 +747,6 @@ impl StateNode {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
-    use crate::port::content_repository::ContentRepository;
     use crate::port::peer_network::PeerNetwork;
     use tempfile::tempdir;
 
@@ -790,7 +789,7 @@ mod tests {
         // Test accessors
         assert_eq!(node.node_id(), "test-node-id");
         assert!(!node.service().local_node_id().is_empty());
-        assert!(node.crdt_repo().list_contents().await.unwrap().is_empty());
+        assert!(node.crdt_repo().health_check().await.is_ok());
         assert!(!node.network().local_peer_id().is_empty());
     }
 

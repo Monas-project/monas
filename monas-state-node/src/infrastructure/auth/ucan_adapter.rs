@@ -523,9 +523,6 @@ mod tests {
         async fn has_genesis(&self, _genesis_cid: &str) -> Result<bool> {
             unimplemented!()
         }
-        async fn list_contents(&self) -> Result<Vec<String>> {
-            unimplemented!()
-        }
         async fn get_access_policy(&self, genesis_cid: &str) -> Result<Option<AccessPolicy>> {
             Ok(self.policies.read().await.get(genesis_cid).cloned())
         }
