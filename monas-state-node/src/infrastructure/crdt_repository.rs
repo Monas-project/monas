@@ -723,6 +723,24 @@ impl ContentRepository for CrslCrdtRepository {
             // Set node_timestamp for import mode to ensure CID consistency across replicas
             op.node_timestamp = Some(serialized_op.node_timestamp);
 
+            // crsl-lib merges each content with the rule its genesis names;
+            // no name means whole-payload LWW, under which a concurrent write
+            // erases a revoke. Every Monas content merges field-wise, so a
+            // genesis naming anything else is not accepted. Later operations
+            // are checked against their genesis by crsl-lib.
+            if let OperationType::Create(_) = op.kind {
+                let named = op.node_metadata.as_ref().map(|m| m.policy_type());
+                if named != Some(MonasMergePolicy::NAME) {
+                    tracing::warn!(
+                        "Refusing operation {}: genesis names merge policy {:?}, not {}",
+                        op.id,
+                        named,
+                        MonasMergePolicy::NAME
+                    );
+                    continue;
+                }
+            }
+
             // A pull-based sync re-sends everything it has, so most operations
             // in a steady-state cluster are ones we already hold. Committing
             // one again rebuilds the same node CID, which the DAG reports as a
@@ -1683,6 +1701,57 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A Create pushed by a peer whose genesis names another rule (or none,
+    /// which crsl-lib treats as whole-payload LWW) would make that content
+    /// merge without the field-wise rule. The state node refuses it, so
+    /// every content it holds merges field-wise.
+    #[tokio::test]
+    async fn imported_genesis_naming_another_merge_policy_is_refused() {
+        use crsl_lib::dasl::node::Node;
+
+        let tmp = tempdir().unwrap();
+        let repo = CrslCrdtRepository::open(tmp.path().join("crdt")).unwrap();
+        for metadata in [
+            None,
+            Some(ContentMetadata::with_policy("lww")),
+            Some(ContentMetadata::with_policy("other-policy")),
+        ] {
+            let payload = ContentPayload {
+                data: b"body".to_vec(),
+                body_updated_at: next_monotonic_timestamp(),
+                access_policy: None,
+            };
+            let ts = next_monotonic_timestamp();
+            let genesis = Node::<ContentPayload, ContentMetadata>::new_genesis(
+                payload.clone(),
+                ts,
+                metadata.clone().unwrap_or_default(),
+            )
+            .content_id()
+            .unwrap();
+            let mut op = Operation::new(genesis, OperationType::Create(payload), "peer".into());
+            op.node_timestamp = Some(ts);
+            op.node_metadata = metadata.clone();
+            let wire = SerializedOperation {
+                data: serde_json::to_vec(&op).unwrap(),
+                genesis_cid: genesis.to_string(),
+                author: "peer".into(),
+                timestamp: op.timestamp,
+                node_timestamp: ts,
+            };
+
+            assert_eq!(
+                repo.apply_operations(&[wire]).await.unwrap(),
+                0,
+                "{metadata:?}"
+            );
+            assert!(
+                !repo.has_genesis(&genesis.to_string()).await.unwrap(),
+                "{metadata:?}: a genesis naming another merge policy was stored"
+            );
         }
     }
 }
