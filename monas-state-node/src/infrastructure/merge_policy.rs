@@ -30,10 +30,12 @@
 //! it out needs the write to carry its token so the merge can check it
 //! against the merged cutoff — a wire-format change tracked separately.
 //!
-//! Every replica must run the same policy (crsl-lib installs it per process;
-//! it does not travel with the data). Replicas merging the same heads under
-//! different rules produce different merge nodes and re-merge until one
-//! rule wins by timestamp — during which the cutoff can regress.
+//! Every replica must run the same policy. Its name travels with the data
+//! (crsl-lib records it in each content's genesis metadata and only applies
+//! an installed policy whose name matches), but the implementation is
+//! process-local: replicas with different code under the same name would
+//! produce different merge nodes and re-merge until one rule wins by
+//! timestamp — during which the cutoff can regress.
 
 use crate::domain::access_policy::AccessPolicy;
 use crsl_lib::convergence::policy::{MergePolicy, ResolveInput};
@@ -45,6 +47,13 @@ use super::crdt_repository::ContentPayload;
 pub struct MonasMergePolicy;
 
 impl MonasMergePolicy {
+    /// The identifier crsl-lib records in each content's genesis metadata and
+    /// matches on every auto-merge. Content whose genesis names another rule
+    /// (or none, which means crsl-lib's whole-payload LWW) is not merged by
+    /// this policy, so every create path must record this name. Changing the
+    /// merge semantics requires a new name; existing content keeps its own.
+    pub const NAME: &'static str = "monas-fieldwise";
+
     fn body_winner(nodes: &[ResolveInput<ContentPayload>]) -> &ResolveInput<ContentPayload> {
         nodes
             .iter()
@@ -78,8 +87,14 @@ impl MergePolicy<ContentPayload> for MonasMergePolicy {
         }
     }
 
+    /// Neither field rule reads the heads' parents, so a merge must not wait
+    /// for (or fail on) parents that have not synced yet.
+    fn requires_parent_payloads(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
-        "monas-fieldwise"
+        Self::NAME
     }
 }
 

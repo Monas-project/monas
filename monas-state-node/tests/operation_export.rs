@@ -21,9 +21,11 @@ async fn verify_export(
     for wire in ops {
         let op: Operation<Cid, ContentPayload> = serde_json::from_slice(&wire.data).unwrap();
         let node = match op.kind {
-            OperationType::Create(payload) => {
-                Node::new_genesis(payload, wire.node_timestamp, ContentMetadata::default())
-            }
+            OperationType::Create(payload) => Node::new_genesis(
+                payload,
+                wire.node_timestamp,
+                op.node_metadata.unwrap_or_default(),
+            ),
             OperationType::Update(payload) | OperationType::Merge(payload) => {
                 let bytes = repo
                     .get_version_node_bytes(genesis, &op.parents[0].to_string())
@@ -51,13 +53,8 @@ async fn verify_export(
     cids
 }
 
-#[tokio::test]
-async fn ambiguous_unstamped_nodes_fail_closed() {
-    use crsl_lib::{
-        graph::storage::{LeveldbNodeStorage, NodeStorage},
-        storage::SharedLeveldb,
-    };
-
+/// Creates content with one update and returns (dir, genesis, tip).
+async fn content_with_one_update() -> (tempfile::TempDir, String, String) {
     let dir = tempdir().unwrap();
     let repo = CrslCrdtRepository::open(dir.path()).unwrap();
     let genesis = repo
@@ -70,6 +67,18 @@ async fn ambiguous_unstamped_nodes_fail_closed() {
         .await
         .unwrap()
         .version_cid;
+    (dir, genesis, tip)
+}
+
+#[tokio::test]
+async fn export_pairs_operations_by_recorded_stamp_not_by_content() {
+    use crsl_lib::{
+        graph::storage::{LeveldbNodeStorage, NodeStorage},
+        storage::SharedLeveldb,
+    };
+
+    let (dir, genesis, tip) = content_with_one_update().await;
+    let repo = CrslCrdtRepository::open(dir.path()).unwrap();
     let bytes = repo
         .get_version_node_bytes(&genesis, &tip)
         .await
@@ -77,18 +86,51 @@ async fn ambiguous_unstamped_nodes_fail_closed() {
         .unwrap();
     drop(repo);
 
-    // Simulate a damaged store with an extra indistinguishable local node.
-    // Neither operation time nor storage ordering justifies choosing a stamp.
-    {
+    // Add a node identical to the tip except for its timestamp. Matching by
+    // content cannot tell the two apart; the recorded stamp can.
+    let duplicate = {
         let db = SharedLeveldb::open(dir.path().join("crdt_db")).unwrap();
         let store = LeveldbNodeStorage::<ContentPayload, ContentMetadata>::new(db);
         let mut duplicate = Node::<ContentPayload, ContentMetadata>::from_bytes(&bytes).unwrap();
         duplicate.timestamp += 1;
         store.put(&duplicate).unwrap();
+        duplicate.content_id().unwrap().to_string()
+    };
+    let repo = CrslCrdtRepository::open(dir.path()).unwrap();
+    let ops = repo.get_operations(&genesis, None).await.unwrap();
+    let cids = verify_export(&repo, &genesis, &ops).await;
+    assert_eq!(cids, vec![genesis, tip]);
+    assert!(!cids.contains(&duplicate));
+}
+
+#[tokio::test]
+async fn operations_without_a_recorded_stamp_are_refused() {
+    use crsl_lib::{
+        crdt::storage::{LeveldbStorage, OperationStorage},
+        storage::SharedLeveldb,
+    };
+
+    let (dir, genesis, _tip) = content_with_one_update().await;
+    let repo = CrslCrdtRepository::open(dir.path()).unwrap();
+    let wire = repo.get_operations(&genesis, None).await.unwrap();
+    drop(repo);
+
+    // Rewrite the update as a store from before crsl-lib recorded node
+    // stamps would hold it. Export must not guess which node it produced.
+    {
+        let db = SharedLeveldb::open(dir.path().join("crdt_db")).unwrap();
+        let store = LeveldbStorage::<Cid, ContentPayload>::new(db);
+        let mut legacy: Operation<Cid, ContentPayload> =
+            serde_json::from_slice(&wire[1].data).unwrap();
+        legacy.node_timestamp = None;
+        store.save_operation(&legacy).unwrap();
     }
     let repo = CrslCrdtRepository::open(dir.path()).unwrap();
     let err = repo.get_operations(&genesis, None).await.unwrap_err();
-    assert!(err.to_string().contains("2 candidates"), "{err}");
+    assert!(
+        err.to_string().contains("no recorded node timestamp"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
