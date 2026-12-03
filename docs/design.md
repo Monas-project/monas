@@ -461,7 +461,7 @@ crsl-libはMonasのために設計されたCIDネイティブなDAG CRDTライ�
 コンフリクト時はフィールド別にマージ（下記）
 ```
 
-並行して進んだ版（複数のhead）は、次のcommitか、headを読む操作の直前に1つのMergeノードへ畳まれる。畳み方はcrsl-libが利用側から受け取るマージポリシーで決まり（`Repo::with_merge_policy`）、state-nodeは版のpayloadを**フィールドごとに別の規則**で畳む：
+並行して進んだ版（複数のhead）は、次のcommitか、headを読む操作の直前に1つのMergeノードへ畳まれる。畳み方はgenesisのmetadataに記録された規則名で決まり、crsl-libはその名前に一致する、利用側から受け取ったマージポリシー（`Repo::with_merge_policy`）を使う。state-nodeは規則名 `monas-fieldwise` を記録し、版のpayloadを**フィールドごとに別の規則**で畳む：
 
 | フィールド | 規則 | 理由 |
 |---|---|---|
@@ -469,13 +469,13 @@ crsl-libはMonasのために設計されたCIDネイティブなDAG CRDTライ�
 | `access_policy.min_valid_issued_at` | 全headの**max** | 失効境界は単調にしか進まない。timestampで選ぶと、境界を知らないノードが受理した並行writeが境界を巻き戻す |
 | `access_policy.owner` / `content_id` | 不変（genesisで確定） | — |
 
-payload全体をtimestampで丸ごと選ぶ（純粋なLWW）と、revokeと並行するwriteの一方が必ず消える — writeがtimestampで勝てばrevokeが消え、revokeが勝てば正当なwriteが消える。どちらも「競合していないフィールドの変更が、競合したフィールドの勝敗に巻き込まれる」のが原因で、フィールド別に畳めば両方残る。マージポリシーはプロセスに焼かれておりデータとともには流れないため、**同じContent Networkの全メンバーが同じ規則を持つ**必要がある。
+payload全体をtimestampで丸ごと選ぶ（純粋なLWW）と、revokeと並行するwriteの一方が必ず消える — writeがtimestampで勝てばrevokeが消え、revokeが勝てば正当なwriteが消える。どちらも「競合していないフィールドの変更が、競合したフィールドの勝敗に巻き込まれる」のが原因で、フィールド別に畳めば両方残る。規則名はデータとともに流れるが、実装はプロセスに焼かれているため、**同じContent Networkの全メンバーが同じ名前で同じ規則を持つ**必要がある。名前のないgenesisは純粋なLWWで畳まれるため、state-nodeは `monas-fieldwise` 以外を名乗るgenesisを受け入れない。後続の版の規則名はgenesisと一致しなければならない。
 
 このマージが決めるのは「Mergeノードに何を入れるか」であり、「そのheadを受理してよかったか」ではない。失効境界を知らないメンバーが旧Tokenで受理したwriteは、最新のwriteであれば本体として残る（境界は残るので以後は書けない）。それを弾くにはwriteが自分のTokenを持ち歩き、マージ時に畳んだ境界に対して検証する必要がある — ワイヤ形式の変更を伴うため別issueで追跡する。
 
 `body_updated_at` は本文と同じ payload に保存する論理的な更新順序であり、別 DAG ではない。本文更新ではローカルの単調 timestamp と観測済みの順序 + 1 の大きい方を採る。policy-only 更新、再マージ、再起動で順序を失わず、同値時は ciphertext の辞書順で決定する。観測・マージ・payload の生成・commit は同じ repository lock 内で行う。
 
-同期 export は operation と DAG ノードを payload・parents・genesis・metadata で対応付け、実ノードの timestamp を送る。履歴の位置対応は使用しない。`since_version` はそのノードと祖先を既知とみなし、兄弟枝を省かず親から順に送る。曖昧な対応は推測せずエラーにする。
+同期 export は operation に記録された実ノードの timestamp と metadata からノードを再構成し、CID で対応付ける。履歴の位置対応は使用しない。`since_version` はそのノードと祖先を既知とみなし、兄弟枝を省かず親から順に送る。timestamp の記録がない operation や曖昧な対応は推測せずエラーにする。
 
 保存・wire 形式の変更: `body_updated_at` は必須で、旧形式を 0 等へ暗黙補完しない。現行デモは顧客利用前のため、全 state-node を同時更新し、新しいストアから開始してコンテンツを再作成する必要がある。既存ストアを維持する場合の移行は未実装。データ削除やデプロイは本変更では行わない。
 
