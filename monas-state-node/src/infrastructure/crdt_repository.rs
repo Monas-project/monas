@@ -140,8 +140,10 @@ impl CrslCrdtRepository {
     /// The node CID is a function of the payload, parents, genesis and the
     /// stamped timestamp, so it can be recomputed from the operation alone —
     /// which is what lets a receiver tell "I already have this" apart from "I
-    /// have a differently-stamped version of this". Metadata comes from the
-    /// parent, mirroring how crsl-lib resolves it when committing.
+    /// have a differently-stamped version of this". Metadata is part of the
+    /// CID too: crsl-lib records the exact metadata on every operation it
+    /// commits, and falls back to the default (Create) or the parent's
+    /// (Update/Merge) only for operations that do not carry it.
     fn node_is_present(repo: &ContentRepo, op: &Operation<Cid, ContentPayload>) -> bool {
         use crsl_lib::dasl::node::Node;
 
@@ -168,20 +170,26 @@ impl CrslCrdtRepository {
                 Node::<ContentPayload, ContentMetadata>::new_genesis(
                     payload.clone(),
                     timestamp,
-                    ContentMetadata::default(),
+                    op.node_metadata.clone().unwrap_or_default(),
                 )
             }
             (OperationType::Update(payload), Some(parent))
             | (OperationType::Merge(payload), Some(parent)) => {
-                let Ok(Some(parent_node)) = repo.dag.get_node(parent) else {
-                    return false;
+                let metadata = match &op.node_metadata {
+                    Some(metadata) => metadata.clone(),
+                    None => {
+                        let Ok(Some(parent_node)) = repo.dag.get_node(parent) else {
+                            return false;
+                        };
+                        parent_node.metadata().clone()
+                    }
                 };
                 Node::new_child(
                     payload.clone(),
                     op.parents.clone(),
                     op.genesis,
                     timestamp,
-                    parent_node.metadata().clone(),
+                    metadata,
                 )
             }
             // Parentless updates are resolved at commit time and cannot be
@@ -534,87 +542,74 @@ impl ContentRepository for CrslCrdtRepository {
             nodes.insert(cid, node);
         }
 
-        // Local operations (including auto-merges) do not store their node
-        // timestamp. Match the complete node structure with only that field
-        // removed; operation timestamps and linear-history positions are NOT
-        // node identities. Imported operations already carry an exact stamp.
-        let mut by_structure: HashMap<Cid, Vec<Cid>> = HashMap::new();
-        for (cid, node) in &nodes {
-            let mut unstamped = node.clone();
-            unstamped.timestamp = 0;
-            by_structure
-                .entry(unstamped.content_id()?)
-                .or_default()
-                .push(*cid);
-        }
-
-        let mut templates = Vec::new();
+        // crsl-lib records every committed operation (local commits,
+        // auto-merges and imports alike) with the exact timestamp and metadata
+        // of the node it produced, so each node is rebuilt from its operation
+        // and identified by CID. Operation timestamps and linear-history
+        // positions are NOT node identities. An operation without a recorded
+        // stamp comes from a store written before crsl-lib recorded it; such
+        // stores are reset rather than matched by guesswork.
+        let mut claimed = HashSet::new();
+        let mut paired = Vec::new();
         let mut deletes = Vec::new();
         for (_, op) in indexed_ops {
+            let timestamp = op.node_timestamp.ok_or_else(|| {
+                anyhow::anyhow!("Operation {} has no recorded node timestamp", op.id)
+            })?;
+            // Same metadata resolution as `node_is_present` (and crsl-lib's
+            // commit): the recorded metadata when the operation carries it.
             let node = match &op.kind {
-                OperationType::Create(payload) => {
-                    Node::new_genesis(payload.clone(), 0, ContentMetadata::default())
-                }
+                OperationType::Create(payload) => Node::new_genesis(
+                    payload.clone(),
+                    timestamp,
+                    op.node_metadata.clone().unwrap_or_default(),
+                ),
                 OperationType::Update(payload) | OperationType::Merge(payload) => {
-                    let parent = op
-                        .parents
-                        .first()
-                        .and_then(|cid| nodes.get(cid))
-                        .ok_or_else(|| anyhow::anyhow!("Missing parent for operation {}", op.id))?;
+                    let metadata = match &op.node_metadata {
+                        Some(metadata) => metadata.clone(),
+                        None => op
+                            .parents
+                            .first()
+                            .and_then(|cid| nodes.get(cid))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("Missing parent for operation {}", op.id)
+                            })?
+                            .metadata()
+                            .clone(),
+                    };
                     Node::new_child(
                         payload.clone(),
                         op.parents.clone(),
                         genesis,
-                        0,
-                        parent.metadata().clone(),
+                        timestamp,
+                        metadata,
                     )
                 }
                 // A delete carries no payload, and crsl-lib fills its node's
                 // payload from whatever the committing replica held, so it
-                // cannot be rebuilt from the operation. Pair it by parents
-                // (and stamp, when imported) once every other node is claimed.
+                // cannot be rebuilt from the operation. Pair it by parents and
+                // stamp once every rebuildable node is claimed.
                 OperationType::Delete => {
-                    deletes.push(op);
+                    deletes.push((op, timestamp));
                     continue;
                 }
             };
-            templates.push((op, node));
+            let cid = node.content_id()?;
+            anyhow::ensure!(
+                nodes.get(&cid) == Some(&node),
+                "Missing DAG node for operation {}",
+                op.id
+            );
+            claimed.insert(cid);
+            paired.push((cid, op));
         }
-
-        // Reserve exact imported matches first. Two replicas can independently
-        // merge identical parents/payloads at different times. Once exchanged,
-        // the imported stamp disambiguates the remaining local merge node.
-        let mut claimed = HashSet::new();
-        let mut paired = Vec::new();
-        let mut local = Vec::new();
-        for (op, mut node) in templates {
-            if let Some(timestamp) = op.node_timestamp {
-                node.timestamp = timestamp;
-                let cid = node.content_id()?;
-                anyhow::ensure!(
-                    nodes.get(&cid) == Some(&node),
-                    "Missing DAG node for operation {}",
-                    op.id
-                );
-                claimed.insert(cid);
-                paired.push((cid, op));
-            } else {
-                local.push((op, node));
-            }
-        }
-        // A delete node copies some version's payload, so it can look exactly
-        // like an update node with the same parents. Claim it before content
-        // matching: an imported delete by parents and stamp, a local one by
-        // parents among the nodes no other operation accounts for.
-        let mut pair_delete = |op: crsl_lib::crdt::operation::Operation<Cid, ContentPayload>,
-                               claimed: &mut HashSet<Cid>|
-         -> Result<()> {
+        for (op, timestamp) in deletes {
             let candidates: Vec<_> = nodes
                 .iter()
                 .filter(|(cid, node)| {
                     !claimed.contains(*cid)
                         && node.parents() == op.parents.as_slice()
-                        && op.node_timestamp.is_none_or(|ts| node.timestamp() == ts)
+                        && node.timestamp() == timestamp
                 })
                 .map(|(cid, _)| *cid)
                 .collect();
@@ -626,37 +621,7 @@ impl ContentRepository for CrslCrdtRepository {
             );
             claimed.insert(candidates[0]);
             paired.push((candidates[0], op));
-            Ok(())
-        };
-        let (stamped_deletes, local_deletes): (Vec<_>, Vec<_>) = deletes
-            .into_iter()
-            .partition(|op| op.node_timestamp.is_some());
-        for op in stamped_deletes {
-            pair_delete(op, &mut claimed)?;
         }
-        let mut local_claims = Vec::new();
-        for (op, node) in local {
-            let candidates: Vec<_> = by_structure
-                .get(&node.content_id()?)
-                .into_iter()
-                .flatten()
-                .filter(|cid| !claimed.contains(*cid))
-                .copied()
-                .collect();
-            anyhow::ensure!(
-                candidates.len() == 1,
-                "Cannot uniquely pair operation {} with its DAG node: {} candidates",
-                op.id,
-                candidates.len()
-            );
-            let cid = candidates[0];
-            claimed.insert(cid);
-            local_claims.push((cid, op));
-        }
-        for op in local_deletes {
-            pair_delete(op, &mut claimed)?;
-        }
-        paired.extend(local_claims);
 
         // A receiver holding one branch tip knows its ancestors, not sibling
         // branches. Unknown versions safely request the complete DAG.
@@ -750,6 +715,24 @@ impl ContentRepository for CrslCrdtRepository {
             // Set node_timestamp for import mode to ensure CID consistency across replicas
             op.node_timestamp = Some(serialized_op.node_timestamp);
 
+            // crsl-lib merges each content with the rule its genesis names;
+            // no name means whole-payload LWW, under which a concurrent write
+            // erases a revoke. Every Monas content merges field-wise, so a
+            // genesis naming anything else is not accepted. Later operations
+            // are checked against their genesis by crsl-lib.
+            if let OperationType::Create(_) = op.kind {
+                let named = op.node_metadata.as_ref().map(|m| m.policy_type());
+                if named != Some(MonasMergePolicy::NAME) {
+                    tracing::warn!(
+                        "Refusing operation {}: genesis names merge policy {:?}, not {}",
+                        op.id,
+                        named,
+                        MonasMergePolicy::NAME
+                    );
+                    continue;
+                }
+            }
+
             // A pull-based sync re-sends everything it has, so most operations
             // in a steady-state cluster are ones we already hold. Committing
             // one again rebuilds the same node CID, which the DAG reports as a
@@ -838,6 +821,13 @@ impl ContentRepository for CrslCrdtRepository {
 
         let mut operations = Vec::new();
 
+        // These operations are applied as imports (explicit node stamps), and
+        // crsl-lib gives an imported node without recorded metadata the
+        // default — whole-payload LWW. Record the field-wise policy on the
+        // genesis and carry it on every operation so each replica rebuilds
+        // the same node CIDs and merges with the same rule.
+        let metadata = ContentMetadata::with_policy(MonasMergePolicy::NAME);
+
         // 1. Build the Create operation and compute genesis CID via pure math
         //    (Node serialization + SHA-256). No storage is touched.
         let placeholder = Self::generate_placeholder_cid(data);
@@ -856,7 +846,7 @@ impl ContentRepository for CrslCrdtRepository {
         let genesis_node = Node::<ContentPayload, ContentMetadata>::new_genesis(
             create_payload,
             create_ts,
-            ContentMetadata::default(),
+            metadata.clone(),
         );
         let genesis_cid = genesis_node
             .content_id()
@@ -866,6 +856,7 @@ impl ContentRepository for CrslCrdtRepository {
             let mut op = create_op;
             op.genesis = genesis_cid;
             op.node_timestamp = Some(create_ts);
+            op.node_metadata = Some(metadata.clone());
             op
         })
         .context("Failed to serialize create operation")?;
@@ -900,7 +891,7 @@ impl ContentRepository for CrslCrdtRepository {
                 vec![genesis_cid],
                 genesis_cid,
                 update_ts,
-                ContentMetadata::default(),
+                metadata.clone(),
             );
             let _update_cid = update_node
                 .content_id()
@@ -910,6 +901,7 @@ impl ContentRepository for CrslCrdtRepository {
                 let mut op = update_op;
                 op.parents = vec![genesis_cid];
                 op.node_timestamp = Some(update_ts);
+                op.node_metadata = Some(metadata);
                 op
             })
             .context("Failed to serialize update operation")?;
@@ -1549,6 +1541,7 @@ mod tests {
     /// Returns the replicas after convergence.
     async fn revoke_on_a_write_on_b(
         write_first: bool,
+        create: CreatePath,
     ) -> (
         CrslCrdtRepository,
         CrslCrdtRepository,
@@ -1563,11 +1556,7 @@ mod tests {
 
         // Shared base: created on a, replicated to b. The policy is set on
         // the first update so both replicas hold it under the genesis.
-        let created = a.create_content(b"AB", "alice", None).await.unwrap();
-        let genesis = created.genesis_cid.clone();
-        a.update_access_policy(&genesis, owner_policy(&genesis), "alice")
-            .await
-            .unwrap();
+        let genesis = create_with_owner(&a, b"AB", create).await;
         let base_ops = a.get_operations(&genesis, None).await.unwrap();
         b.apply_operations(&base_ops).await.unwrap();
         assert_eq!(b.get_latest(&genesis).await.unwrap().unwrap(), b"AB");
@@ -1610,14 +1599,16 @@ mod tests {
     /// body, but the revoke must not be erased by it.
     #[tokio::test]
     async fn concurrent_write_after_revoke_keeps_cutoff_on_both_replicas() {
-        let (a, b, genesis, _ta, _tb) = revoke_on_a_write_on_b(false).await;
-        for (name, r) in [("a", &a), ("b", &b)] {
-            let policy = r.get_access_policy(&genesis).await.unwrap().unwrap();
-            assert!(
-                policy.min_valid_issued_at() > 0,
-                "replica {name}: the revoke was erased by the concurrent write"
-            );
-            assert_eq!(r.get_latest(&genesis).await.unwrap().unwrap(), b"ABC");
+        for create in [CreatePath::Local, CreatePath::Prepared] {
+            let (a, b, genesis, _ta, _tb) = revoke_on_a_write_on_b(false, create).await;
+            for (name, r) in [("a", &a), ("b", &b)] {
+                let policy = r.get_access_policy(&genesis).await.unwrap().unwrap();
+                assert!(
+                    policy.min_valid_issued_at() > 0,
+                    "{create:?} replica {name}: the revoke was erased by the concurrent write"
+                );
+                assert_eq!(r.get_latest(&genesis).await.unwrap().unwrap(), b"ABC");
+            }
         }
         // Each replica mints its own merge node (its own timestamp), so the
         // head CIDs differ until the next sync merges the two merge nodes —
@@ -1630,17 +1621,151 @@ mod tests {
     /// write it never conflicted with must survive.
     #[tokio::test]
     async fn concurrent_revoke_after_write_keeps_write_on_both_replicas() {
-        let (a, b, genesis, _ta, _tb) = revoke_on_a_write_on_b(true).await;
-        for (name, r) in [("a", &a), ("b", &b)] {
-            let policy = r.get_access_policy(&genesis).await.unwrap().unwrap();
-            assert!(
-                policy.min_valid_issued_at() > 0,
-                "replica {name}: cutoff lost"
-            );
+        for create in [CreatePath::Local, CreatePath::Prepared] {
+            let (a, b, genesis, _ta, _tb) = revoke_on_a_write_on_b(true, create).await;
+            for (name, r) in [("a", &a), ("b", &b)] {
+                let policy = r.get_access_policy(&genesis).await.unwrap().unwrap();
+                assert!(
+                    policy.min_valid_issued_at() > 0,
+                    "{create:?} replica {name}: cutoff lost"
+                );
+                assert_eq!(
+                    r.get_latest(&genesis).await.unwrap().unwrap(),
+                    b"ABC",
+                    "{create:?} replica {name}: a policy-only revoke overwrote a concurrent write"
+                );
+            }
+        }
+    }
+
+    /// How the shared base content is created. The state node's create
+    /// endpoint uses `prepare_create_operations` + `apply_operations` (an
+    /// import with explicit node stamps); `create_content` is a local commit.
+    #[derive(Debug, Clone, Copy)]
+    enum CreatePath {
+        Local,
+        Prepared,
+    }
+
+    /// Creates content owned by alice through `create` and returns its genesis.
+    async fn create_with_owner(
+        repo: &CrslCrdtRepository,
+        data: &[u8],
+        create: CreatePath,
+    ) -> String {
+        match create {
+            CreatePath::Local => {
+                let genesis = repo
+                    .create_content(data, "alice", None)
+                    .await
+                    .unwrap()
+                    .genesis_cid;
+                repo.update_access_policy(&genesis, owner_policy(&genesis), "alice")
+                    .await
+                    .unwrap();
+                genesis
+            }
+            CreatePath::Prepared => {
+                let prepared = repo
+                    .prepare_create_operations(
+                        data,
+                        "alice",
+                        Some(Identity::user("alice".to_string()).unwrap()),
+                    )
+                    .await
+                    .unwrap();
+                let applied = repo.apply_operations(&prepared.operations).await.unwrap();
+                assert_eq!(applied, prepared.operations.len());
+                prepared.genesis_cid
+            }
+        }
+    }
+
+    fn policy_name_of(repo: &CrslCrdtRepository, cid: &str) -> String {
+        let cid = CrslCrdtRepository::parse_cid(cid).unwrap();
+        let node = repo.repo.lock().dag.get_node(&cid).unwrap().unwrap();
+        node.metadata().policy_type().to_string()
+    }
+
+    /// crsl-lib picks the auto-merge rule by the name recorded in genesis
+    /// metadata; an unnamed genesis silently merges with whole-payload LWW.
+    /// Every create path, and every replica it reaches, must record ours.
+    #[tokio::test]
+    async fn every_create_path_records_the_fieldwise_merge_policy() {
+        for create in [CreatePath::Local, CreatePath::Prepared] {
+            let tmp_a = tempdir().unwrap();
+            let tmp_b = tempdir().unwrap();
+            let a = CrslCrdtRepository::open(tmp_a.path().join("crdt")).unwrap();
+            let b = CrslCrdtRepository::open(tmp_b.path().join("crdt")).unwrap();
+            let genesis = create_with_owner(&a, b"body", create).await;
+            let ops = a.get_operations(&genesis, None).await.unwrap();
+            assert_eq!(b.apply_operations(&ops).await.unwrap(), ops.len());
+
+            for (name, r) in [("creator", &a), ("replica", &b)] {
+                let head = r
+                    .get_latest_with_version(&genesis)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1;
+                for cid in [&genesis, &head] {
+                    assert_eq!(
+                        policy_name_of(r, cid),
+                        MonasMergePolicy::NAME,
+                        "{create:?} {name}: node {cid} does not name the field-wise policy"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A Create pushed by a peer whose genesis names another rule (or none,
+    /// which crsl-lib treats as whole-payload LWW) would make that content
+    /// merge without the field-wise rule. The state node refuses it, so
+    /// every content it holds merges field-wise.
+    #[tokio::test]
+    async fn imported_genesis_naming_another_merge_policy_is_refused() {
+        use crsl_lib::dasl::node::Node;
+
+        let tmp = tempdir().unwrap();
+        let repo = CrslCrdtRepository::open(tmp.path().join("crdt")).unwrap();
+        for metadata in [
+            None,
+            Some(ContentMetadata::with_policy("lww")),
+            Some(ContentMetadata::with_policy("other-policy")),
+        ] {
+            let payload = ContentPayload {
+                data: b"body".to_vec(),
+                body_updated_at: next_monotonic_timestamp(),
+                access_policy: None,
+            };
+            let ts = next_monotonic_timestamp();
+            let genesis = Node::<ContentPayload, ContentMetadata>::new_genesis(
+                payload.clone(),
+                ts,
+                metadata.clone().unwrap_or_default(),
+            )
+            .content_id()
+            .unwrap();
+            let mut op = Operation::new(genesis, OperationType::Create(payload), "peer".into());
+            op.node_timestamp = Some(ts);
+            op.node_metadata = metadata.clone();
+            let wire = SerializedOperation {
+                data: serde_json::to_vec(&op).unwrap(),
+                genesis_cid: genesis.to_string(),
+                author: "peer".into(),
+                timestamp: op.timestamp,
+                node_timestamp: ts,
+            };
+
             assert_eq!(
-                r.get_latest(&genesis).await.unwrap().unwrap(),
-                b"ABC",
-                "replica {name}: a policy-only revoke overwrote a concurrent write"
+                repo.apply_operations(&[wire]).await.unwrap(),
+                0,
+                "{metadata:?}"
+            );
+            assert!(
+                !repo.has_genesis(&genesis.to_string()).await.unwrap(),
+                "{metadata:?}: a genesis naming another merge policy was stored"
             );
         }
     }
