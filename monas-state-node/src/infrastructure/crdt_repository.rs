@@ -18,7 +18,7 @@ use crsl_lib::crdt::operation::{Operation, OperationType};
 use crsl_lib::crdt::storage::LeveldbStorage;
 use crsl_lib::crdt::timestamp::next_monotonic_timestamp;
 use crsl_lib::graph::dag::DagGraph;
-use crsl_lib::graph::storage::{LeveldbNodeStorage, NodeStorage};
+use crsl_lib::graph::storage::LeveldbNodeStorage;
 use crsl_lib::repo::Repo;
 use crsl_lib::storage::SharedLeveldb;
 use multihash_codetable::{Code, MultihashDigest};
@@ -128,10 +128,18 @@ impl CrslCrdtRepository {
             .map_err(|e| anyhow::anyhow!("Failed to merge concurrent heads: {}", e))
     }
 
-    /// Check if the repository is healthy (can list contents).
+    /// Check that the store answers a read (`/health/ready`).
+    ///
+    /// One point lookup of a node that does not exist. The check used to list
+    /// every content, a full scan of the store under the repository lock on
+    /// every readiness probe; its cost grew with the stored versions while
+    /// telling nothing more about whether the store is readable.
     pub async fn health_check(&self) -> Result<()> {
-        // A simple read operation to verify DB is responsive
-        let _contents = self.list_contents().await?;
+        let probe = Self::generate_placeholder_cid(b"monas-state-node health check");
+        let repo = self.repo.lock();
+        repo.dag
+            .get_node(&probe)
+            .map_err(|e| anyhow::anyhow!("Failed to read the node store: {}", e))?;
         Ok(())
     }
 
@@ -789,27 +797,6 @@ impl ContentRepository for CrslCrdtRepository {
         Ok(matches!(repo.dag.get_node(&genesis), Ok(Some(_))))
     }
 
-    async fn list_contents(&self) -> Result<Vec<String>> {
-        let repo = self.repo.lock();
-
-        // Get all nodes and collect unique genesis CIDs
-        let node_map = repo
-            .dag
-            .storage
-            .get_node_map()
-            .map_err(|e| anyhow::anyhow!("Failed to get node map: {}", e))?;
-
-        let mut genesis_cids = std::collections::HashSet::new();
-        for cid in node_map.keys() {
-            // Try to get the genesis for each node
-            if let Ok(genesis) = repo.get_genesis(cid) {
-                genesis_cids.insert(genesis.to_string());
-            }
-        }
-
-        Ok(genesis_cids.into_iter().collect())
-    }
-
     async fn prepare_create_operations(
         &self,
         data: &[u8],
@@ -1327,9 +1314,11 @@ mod tests {
             .unwrap();
 
         // Creator's own repo must be untouched by prepare_create_operations.
-        assert_eq!(
-            creator_repo.list_contents().await.unwrap().len(),
-            0,
+        assert!(
+            !creator_repo
+                .has_genesis(&prepared.genesis_cid)
+                .await
+                .unwrap(),
             "prepare_create_operations must not persist to the creator's repo"
         );
         assert!(
@@ -1492,19 +1481,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_contents() {
+    async fn health_check_reads_the_store_with_and_without_content() {
         let tmp = tempdir().unwrap();
         let repo = CrslCrdtRepository::open(tmp.path()).unwrap();
+        repo.health_check().await.unwrap();
 
-        let data1 = b"Content 1";
-        let result1 = repo.create_content(data1, "author", None).await.unwrap();
-
-        let data2 = b"Content 2";
-        let result2 = repo.create_content(data2, "author", None).await.unwrap();
-
-        let contents = repo.list_contents().await.unwrap();
-        assert!(contents.contains(&result1.genesis_cid));
-        assert!(contents.contains(&result2.genesis_cid));
+        repo.create_content(b"Content 1", "author", None)
+            .await
+            .unwrap();
+        repo.health_check().await.unwrap();
     }
 
     #[tokio::test]

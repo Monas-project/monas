@@ -610,10 +610,6 @@ impl ContentRepository for MockContentRepository {
         Ok(self.contents.lock().await.contains_key(genesis_cid))
     }
 
-    async fn list_contents(&self) -> Result<Vec<String>> {
-        Ok(self.contents.lock().await.keys().cloned().collect())
-    }
-
     async fn get_access_policy(&self, genesis_cid: &str) -> Result<Option<AccessPolicy>> {
         if *self.access_policy_error.lock().await {
             return Err(anyhow::anyhow!("policy store unavailable"));
