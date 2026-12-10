@@ -366,4 +366,22 @@ mod tests {
         assert!(!token.has_capability("monas://content/abc123", &CapabilityAction::Write));
         assert!(!token.has_capability("monas://content/xyz789", &CapabilityAction::Read));
     }
+
+    /// RUSTSEC-2026-0650: `from_jwt` parses the payload before any signature check,
+    /// so an unauthenticated token must not be able to overflow the stack via `fct`.
+    #[test]
+    fn test_from_jwt_rejects_nested_raw_value_fct_without_overflow() {
+        use crate::test_utils::{nested_raw_value_json, unsigned_jwt};
+        let claims = |fct: &str| {
+            format!(
+                r#"{{"fct":{fct},"iss":"monas:user:04aaaa","aud":"monas:user:04bbbb","iat":0,"jti":"j","att":[]}}"#
+            )
+        };
+
+        // The surrounding claims are valid, so a failure below comes from `fct`.
+        assert!(AuthToken::from_jwt(&unsigned_jwt(&claims(r#"{"a":1}"#))).is_ok());
+
+        let jwt = unsigned_jwt(&claims(&nested_raw_value_json(100)));
+        assert!(AuthToken::from_jwt(&jwt).is_err());
+    }
 }
