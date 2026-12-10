@@ -822,3 +822,34 @@ pub fn create_test_operation(genesis_cid: &str, author: &str) -> SerializedOpera
         node_timestamp: 12345,
     }
 }
+
+/// A JSON value that nests `serde_json`'s private RawValue map key `layers` deep,
+/// each layer wrapping 120 levels of arrays.
+///
+/// serde_json < 1.0.157 with the `raw_value` feature re-parsed the string under that
+/// key with a fresh recursion budget, so this input slipped past the 128-level depth
+/// limit and overflowed the stack while deserializing a `serde_json::Value`
+/// (RUSTSEC-2026-0650). Taken from the advisory.
+pub fn nested_raw_value_json(layers: usize) -> String {
+    let mut nested = "1".to_string();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    nested
+}
+
+/// An unsigned ES256 JWT carrying `payload_json` verbatim as its payload.
+pub fn unsigned_jwt(payload_json: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let header = r#"{"alg":"ES256","typ":"JWT","ver":"1.0"}"#;
+    format!(
+        "{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(header),
+        URL_SAFE_NO_PAD.encode(payload_json),
+        URL_SAFE_NO_PAD.encode([0u8; 64])
+    )
+}
