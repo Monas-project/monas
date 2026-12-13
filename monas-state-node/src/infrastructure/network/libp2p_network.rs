@@ -62,6 +62,10 @@ const PEER_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// re-dial, and is deliberately independent of `min_replication_factor`.
 const HEALTHY_PEER_COUNT: usize = 3;
 
+/// Most distinct peers a node keeps connections to (M-3). A connection from a
+/// new peer beyond this is closed to prevent FD/memory exhaustion.
+const MAX_CONNECTED_PEERS: usize = 256;
+
 /// The address of a freshly established connection, if it is one we could dial
 /// again later.
 ///
@@ -1150,6 +1154,45 @@ impl Libp2pNetwork {
         }
     }
 
+    /// Records an established connection in `peers`. Returns `false` when the
+    /// peer is new and `MAX_CONNECTED_PEERS` is already reached; the caller
+    /// must then close the connection.
+    fn record_connection_established(
+        peers: &mut HashMap<PeerId, Vec<Multiaddr>>,
+        peer_id: PeerId,
+        addr: Multiaddr,
+    ) -> bool {
+        if !peers.contains_key(&peer_id) && peers.len() >= MAX_CONNECTED_PEERS {
+            return false;
+        }
+        peers.entry(peer_id).or_default().push(addr);
+        true
+    }
+
+    /// Records a closed connection in `peers`.
+    ///
+    /// One peer can hold several connections: two nodes that dial each other
+    /// at the same moment both get a connection, and one of them is closed
+    /// right away. The peer stays connected through the other, so it is
+    /// forgotten only when `num_established` (the connections still open to
+    /// it) reaches zero. Forgetting it on any close dropped a connected peer
+    /// from `/health/ready`'s count until it reconnected, and made
+    /// connectivity maintenance keep re-dialling it.
+    fn record_connection_closed(
+        peers: &mut HashMap<PeerId, Vec<Multiaddr>>,
+        peer_id: &PeerId,
+        addr: &Multiaddr,
+        num_established: u32,
+    ) {
+        if num_established == 0 {
+            peers.remove(peer_id);
+        } else if let Some(addrs) = peers.get_mut(peer_id) {
+            if let Some(pos) = addrs.iter().position(|a| a == addr) {
+                addrs.remove(pos);
+            }
+        }
+    }
+
     /// Handle a swarm event.
     #[allow(clippy::too_many_arguments)]
     async fn handle_swarm_event(
@@ -1205,24 +1248,30 @@ impl Libp2pNetwork {
                 let addr = endpoint.get_remote_address().clone();
                 info!("Connection established with {} at {}", peer_id, addr);
 
-                // Enforce connection limit (M-3): close excess connections to prevent
-                // FD/memory exhaustion. Limit total unique peers to 256.
-                const MAX_CONNECTED_PEERS: usize = 256;
                 let mut peers = connected_peers.write().await;
-                let peer_count = peers.len();
-                if !peers.contains_key(&peer_id) && peer_count >= MAX_CONNECTED_PEERS {
+                if !Self::record_connection_established(&mut peers, peer_id, addr) {
                     warn!(
                         "Connection limit reached ({}/{}), closing connection to {}",
-                        peer_count, MAX_CONNECTED_PEERS, peer_id
+                        peers.len(),
+                        MAX_CONNECTED_PEERS,
+                        peer_id
                     );
                     let _ = swarm.close_connection(connection_id);
-                } else {
-                    peers.entry(peer_id).or_insert_with(Vec::new).push(addr);
                 }
             }
-            SwarmEvent::ConnectionClosed { peer_id, .. } => {
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                endpoint,
+                num_established,
+                ..
+            } => {
                 info!("Connection closed with {}", peer_id);
-                connected_peers.write().await.remove(&peer_id);
+                Self::record_connection_closed(
+                    &mut *connected_peers.write().await,
+                    &peer_id,
+                    endpoint.get_remote_address(),
+                    num_established,
+                );
             }
             SwarmEvent::NewListenAddr { address, .. } => {
                 info!("Listening on {}", address);
@@ -2957,6 +3006,98 @@ mod tests {
             None,
             "inbound send_back_addr is an ephemeral port and must not be stored"
         );
+    }
+
+    /// Replays the connection events a hosted node logged when a restarted
+    /// peer and the node dialled each other at the same moment: an inbound
+    /// connection, an outbound one, then libp2p closing the duplicate, all
+    /// within one millisecond. The peer is still connected through the
+    /// remaining connection, so `/health/ready` must keep counting it. The
+    /// node had reported 1 peer while it was connected to all 3.
+    #[tokio::test]
+    async fn closing_a_duplicate_connection_keeps_the_peer_counted() {
+        let dir = tempdir().unwrap();
+        let (network, _command_rx) = network_with_stub_swarm(dir.path());
+        let others: Vec<PeerId> = (0..2).map(|_| PeerId::random()).collect();
+        let restarted = PeerId::random();
+        let inbound: Multiaddr = "/ip4/10.0.10.182/tcp/48312".parse().unwrap();
+        let outbound: Multiaddr = "/ip4/10.0.10.182/tcp/9001".parse().unwrap();
+
+        {
+            let mut peers = network.connected_peers.write().await;
+            for peer in &others {
+                let addr: Multiaddr = "/ip4/10.0.10.1/tcp/9001".parse().unwrap();
+                assert!(Libp2pNetwork::record_connection_established(
+                    &mut peers, *peer, addr
+                ));
+            }
+            assert!(Libp2pNetwork::record_connection_established(
+                &mut peers,
+                restarted,
+                inbound.clone()
+            ));
+            assert!(Libp2pNetwork::record_connection_established(
+                &mut peers,
+                restarted,
+                outbound.clone()
+            ));
+            // libp2p reports one connection still open to the peer.
+            Libp2pNetwork::record_connection_closed(&mut peers, &restarted, &inbound, 1);
+        }
+
+        assert_eq!(network.connected_peer_count().await, 3);
+        assert_eq!(
+            network.connected_peers.read().await.get(&restarted),
+            Some(&vec![outbound]),
+            "only the closed connection's address is dropped"
+        );
+    }
+
+    /// When the last connection to a peer closes, the peer is gone.
+    #[tokio::test]
+    async fn closing_the_last_connection_forgets_the_peer() {
+        let dir = tempdir().unwrap();
+        let (network, _command_rx) = network_with_stub_swarm(dir.path());
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/10.0.10.182/tcp/9001".parse().unwrap();
+
+        {
+            let mut peers = network.connected_peers.write().await;
+            assert!(Libp2pNetwork::record_connection_established(
+                &mut peers,
+                peer,
+                addr.clone()
+            ));
+            Libp2pNetwork::record_connection_closed(&mut peers, &peer, &addr, 0);
+        }
+
+        assert_eq!(network.connected_peer_count().await, 0);
+    }
+
+    /// A new peer beyond `MAX_CONNECTED_PEERS` is refused, but another
+    /// connection to a peer already counted is not.
+    #[test]
+    fn connection_limit_refuses_only_new_peers() {
+        let addr: Multiaddr = "/ip4/10.0.10.1/tcp/9001".parse().unwrap();
+        let mut peers = HashMap::new();
+        for _ in 0..MAX_CONNECTED_PEERS {
+            assert!(Libp2pNetwork::record_connection_established(
+                &mut peers,
+                PeerId::random(),
+                addr.clone()
+            ));
+        }
+        let known = *peers.keys().next().unwrap();
+
+        assert!(!Libp2pNetwork::record_connection_established(
+            &mut peers,
+            PeerId::random(),
+            addr.clone()
+        ));
+        assert!(Libp2pNetwork::record_connection_established(
+            &mut peers, known, addr
+        ));
+        assert_eq!(peers.len(), MAX_CONNECTED_PEERS);
     }
 
     #[tokio::test]
