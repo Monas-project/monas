@@ -331,4 +331,23 @@ mod tests {
         let result = AuthToken::from_jwt("a.b");
         assert!(matches!(result, Err(AuthTokenParseError::InvalidFormat(_))));
     }
+
+    /// RUSTSEC-2026-0650: `fct` is parsed before any signature check, so an
+    /// unauthenticated token must not be able to overflow the stack through it.
+    #[test]
+    fn parse_rejects_nested_raw_value_fct_without_overflow() {
+        use crate::test_utils::{nested_raw_value_json, unsigned_jwt};
+        let claims = |fct: &str| {
+            format!(r#"{{"fct":{fct},"iss":[1],"aud":[2],"iat":0,"jti":"j","att":[]}}"#)
+        };
+
+        // The surrounding claims are valid, so a failure below comes from `fct`.
+        assert!(AuthToken::from_jwt(&unsigned_jwt(&claims(r#"{"a":1}"#))).is_ok());
+
+        let jwt = unsigned_jwt(&claims(&nested_raw_value_json(100)));
+        assert!(matches!(
+            AuthToken::from_jwt(&jwt),
+            Err(AuthTokenParseError::JsonError(_))
+        ));
+    }
 }
